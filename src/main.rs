@@ -21,7 +21,6 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -879,40 +878,10 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-
-unsafe fn autostart_get() -> bool {
-    let mut key = HKEY::default();
-    if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_READ, &mut key).is_err() {
-        return false;
-    }
-    let r = RegQueryValueExW(key, w!("Zap"), None, None, None, None).is_ok();
-    let _ = RegCloseKey(key);
-    r
-}
-
-unsafe fn autostart_set(on: bool) {
-    let mut key = HKEY::default();
-    if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_SET_VALUE, &mut key).is_err() {
-        return;
-    }
-    if on {
-        if let Ok(exe) = std::env::current_exe() {
-            let v = wide(&format!("\"{}\"", exe.display()));
-            let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-            let _ = RegSetValueExW(key, w!("Zap"), None, REG_SZ, Some(bytes));
-        }
-    } else {
-        let _ = RegDeleteValueW(key, w!("Zap"));
-    }
-    let _ = RegCloseKey(key);
-}
-
 unsafe fn tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let auto = autostart_get();
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Mostrar"));
-    let _ = AppendMenuW(menu, if auto { MF_STRING | MF_CHECKED } else { MF_STRING }, 2, w!("Iniciar con Windows"));
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Abrir carpeta de inicio automático"));
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("Recargar índice"));
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("Abrir configuración"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -924,7 +893,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
     match cmd.0 {
         1 => show(hwnd),
-        2 => autostart_set(!auto),
+        2 => shell_open("shell:startup", None),
         3 => start_index(hwnd),
         4 => {
             let p = index::data_dir().join("config.txt");

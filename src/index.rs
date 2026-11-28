@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use windows::core::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::*;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -102,16 +103,36 @@ pub fn load_uwp_cache() -> Vec<Entry> {
         .unwrap_or_default()
 }
 
-/// Apps de la Tienda y del sistema vía Get-StartApps (se ejecuta en segundo plano).
+/// Apps de la Tienda y del sistema: enumera la carpeta virtual shell:AppsFolder (API nativa, sin PowerShell).
 pub fn scan_uwp() -> Vec<Entry> {
-    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-                  Get-StartApps | ForEach-Object { $_.Name + '|' + $_.AppID }";
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut text = String::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let folder: Result<IShellItem> = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None);
+        if let Ok(folder) = folder {
+            let en: Result<IEnumShellItems> = folder.BindToHandler(None, &BHID_EnumItems);
+            if let Ok(en) = en {
+                loop {
+                    let mut arr: [Option<IShellItem>; 1] = [None];
+                    let mut fetched = 0u32;
+                    if en.Next(&mut arr, Some(&mut fetched)).is_err() || fetched == 0 {
+                        break;
+                    }
+                    let Some(it) = arr[0].take() else { break };
+                    let name = it.GetDisplayName(SIGDN_NORMALDISPLAY);
+                    let id = it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING);
+                    if let (Ok(n), Ok(i)) = (name, id) {
+                        if let (Ok(n2), Ok(i2)) = (n.to_string(), i.to_string()) {
+                            text.push_str(&format!("{}|{}\n", n2, i2));
+                        }
+                        CoTaskMemFree(Some(n.0 as *const _));
+                        CoTaskMemFree(Some(i.0 as *const _));
+                    }
+                }
+            }
+        }
+        CoUninitialize();
+    }
     let v = parse_uwp(&text);
     if !v.is_empty() {
         let _ = fs::write(data_dir().join("apps.cache"), text);
