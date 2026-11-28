@@ -64,6 +64,7 @@ enum Action {
     Copy(String),
     Cmd(String),
     Sys(Sys),
+    Project(String),
 }
 
 #[derive(Clone)]
@@ -83,9 +84,11 @@ struct Row {
 
 struct Cand {
     name: String,
-    sub: &'static str,
+    key: String,
+    sub: String,
     action: Action,
     icon: Icon,
+    is_project: bool,
 }
 
 struct Web {
@@ -114,6 +117,9 @@ struct App {
     max_rows: usize,
     webs: Vec<Web>,
     wm_taskbar: u32,
+    projects: Vec<index::Entry>,
+    project_roots: Vec<String>,
+    code_exe: Option<String>,
 }
 
 thread_local! {
@@ -155,7 +161,12 @@ web=yt|YouTube|https://www.youtube.com/results?search_query={}\r\n\
 web=ddg|DuckDuckGo|https://duckduckgo.com/?q={}\r\n\
 web=w|Wikipedia|https://es.wikipedia.org/w/index.php?search={}\r\n\
 web=maps|Google Maps|https://www.google.com/maps/search/{}\r\n\
-web=gh|GitHub|https://github.com/search?q={}\r\n";
+web=gh|GitHub|https://github.com/search?q={}\r\n\
+# Proyectos de VS Code: carpetas cuyas subcarpetas son tus proyectos (una línea por carpeta).\r\n\
+# Si no pones ninguna, Zap prueba carpetas típicas (dev, Projects, source\\repos, ...).\r\n\
+# projects=C:\\Users\\TuUsuario\\dev\r\n\
+# Ruta de Code.exe (opcional, normalmente se detecta sola)\r\n\
+# vscode=C:\\Users\\TuUsuario\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\r\n";
 
 fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let mut mods = MOD_NOREPEAT;
@@ -226,6 +237,8 @@ impl App {
         let mut hotkey = parse_hotkey("Alt+Space").unwrap();
         let mut max_rows = 8usize;
         let mut webs: Vec<Web> = Vec::new();
+        let mut project_roots: Vec<String> = Vec::new();
+        let mut vscode_cfg: Option<String> = None;
         for line in cfg.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -241,6 +254,19 @@ impl App {
                     "max_results" => {
                         if let Ok(n) = v.trim().parse::<usize>() {
                             max_rows = n.clamp(1, 10);
+                        }
+                    }
+                    "projects" => {
+                        let up = std::env::var("USERPROFILE").unwrap_or_default();
+                        let p = v.trim().replace("%USERPROFILE%", &up);
+                        if !p.is_empty() {
+                            project_roots.push(p);
+                        }
+                    }
+                    "vscode" => {
+                        let p = v.trim().to_string();
+                        if !p.is_empty() {
+                            vscode_cfg = Some(p);
                         }
                     }
                     "web" => {
@@ -270,6 +296,11 @@ impl App {
             }
         }
 
+        if project_roots.is_empty() {
+            project_roots = index::default_roots();
+        }
+        let code_exe = index::find_vscode(vscode_cfg.as_deref());
+
         let mut cfgm = Config::DEFAULT;
         cfgm.prefer_prefix = true;
 
@@ -293,6 +324,9 @@ impl App {
             max_rows,
             webs,
             wm_taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
+            projects: Vec::new(),
+            project_roots,
+            code_exe,
         };
         app.rebuild();
         app
@@ -326,18 +360,22 @@ impl App {
             names.insert(e.name.to_lowercase());
             c.push(Cand {
                 name: e.name.clone(),
-                sub: "Aplicación",
+                key: e.name.to_lowercase(),
+                sub: "Aplicación".into(),
                 action: Action::Open(e.target.clone()),
                 icon: Icon::Path(e.target.clone()),
+                is_project: false,
             });
         }
         for e in &self.uwp {
             if names.insert(e.name.to_lowercase()) {
                 c.push(Cand {
                     name: e.name.clone(),
-                    sub: "Aplicación",
+                    key: e.name.to_lowercase(),
+                    sub: "Aplicación".into(),
                     action: Action::Uwp(e.target.clone()),
                     icon: Icon::Letter(e.name.chars().next().unwrap_or('?').to_ascii_uppercase()),
+                    is_project: false,
                 });
             }
         }
@@ -351,7 +389,28 @@ impl App {
             ("Salir de Zap (exit quit)", Sys::Quit, '×'),
         ];
         for (n, s, ch) in sys {
-            c.push(Cand { name: n.to_string(), sub: "Sistema", action: Action::Sys(s), icon: Icon::Letter(ch) });
+            c.push(Cand {
+                name: n.to_string(),
+                key: n.to_lowercase(),
+                sub: "Sistema".into(),
+                action: Action::Sys(s),
+                icon: Icon::Letter(ch),
+                is_project: false,
+            });
+        }
+        for e in &self.projects {
+            let icon = match &self.code_exe {
+                Some(x) => Icon::Path(x.clone()),
+                None => Icon::Path(e.target.clone()),
+            };
+            c.push(Cand {
+                name: e.name.clone(),
+                key: format!("proj|{}", e.target.to_lowercase()),
+                sub: format!("Proyecto · {}", e.target),
+                action: Action::Project(e.target.clone()),
+                icon,
+                is_project: true,
+            });
         }
         self.cands = c;
     }
@@ -362,12 +421,68 @@ impl App {
         let mut rows: Vec<Row> = Vec::new();
         let max = self.max_rows;
 
+        // Modo proyectos: "code ", "c " o "p " + texto
+        {
+            let raw = self.query.to_lowercase();
+            let mut pm: Option<String> = None;
+            for pfx in ["code ", "c ", "p "] {
+                if raw.starts_with(pfx) {
+                    pm = Some(self.query.get(pfx.len()..).unwrap_or("").trim().to_string());
+                    break;
+                }
+            }
+            if let Some(rest) = pm {
+                let mut items: Vec<(u32, usize)> = Vec::new();
+                if rest.is_empty() {
+                    for (i, c) in self.cands.iter().enumerate() {
+                        if c.is_project {
+                            items.push((self.history.get(&c.key).copied().unwrap_or(0), i));
+                        }
+                    }
+                } else {
+                    let pat = Pattern::parse(&rest, CaseMatching::Smart, Normalization::Smart);
+                    let mut buf: Vec<char> = Vec::new();
+                    for (i, c) in self.cands.iter().enumerate() {
+                        if !c.is_project {
+                            continue;
+                        }
+                        if let Some(s) = pat.score(Utf32Str::new(&c.name, &mut buf), &mut self.matcher) {
+                            let boost = self.history.get(&c.key).copied().unwrap_or(0).min(20) * 5;
+                            items.push((s + boost, i));
+                        }
+                    }
+                }
+                items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                for (_, i) in items.into_iter().take(max) {
+                    let c = &self.cands[i];
+                    rows.push(Row {
+                        title: c.name.clone(),
+                        sub: c.sub.clone(),
+                        action: c.action.clone(),
+                        icon: c.icon.clone(),
+                        hist: Some(c.key.clone()),
+                    });
+                }
+                if rows.is_empty() {
+                    rows.push(Row {
+                        title: "No hay proyectos que mostrar".into(),
+                        sub: "Añade carpetas con projects=C:\\ruta en la configuración (icono de bandeja)".into(),
+                        action: Action::None,
+                        icon: Icon::Letter('!'),
+                        hist: None,
+                    });
+                }
+                self.rows = rows;
+                return;
+            }
+        }
+
         if q.is_empty() {
             // Más usadas
             let mut used: Vec<(&Cand, u32)> = self
                 .cands
                 .iter()
-                .filter_map(|c| self.history.get(&c.name.to_lowercase()).map(|n| (c, *n)))
+                .filter_map(|c| self.history.get(&c.key).map(|n| (c, *n)))
                 .filter(|(c, _)| !matches!(c.action, Action::Sys(_)))
                 .collect();
             used.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.name.cmp(&b.0.name)));
@@ -377,7 +492,7 @@ impl App {
                     sub: "Más usadas".into(),
                     action: c.action.clone(),
                     icon: c.icon.clone(),
-                    hist: Some(c.name.to_lowercase()),
+                    hist: Some(c.key.clone()),
                 });
             }
             self.rows = rows;
@@ -446,7 +561,7 @@ impl App {
         let mut scored: Vec<(u32, usize)> = Vec::new();
         for (i, c) in self.cands.iter().enumerate() {
             if let Some(s) = pat.score(Utf32Str::new(&c.name, &mut buf), &mut self.matcher) {
-                let boost = self.history.get(&c.name.to_lowercase()).copied().unwrap_or(0).min(20) * 5;
+                let boost = self.history.get(&c.key).copied().unwrap_or(0).min(20) * 5;
                 scored.push((s + boost, i));
             }
         }
@@ -461,10 +576,10 @@ impl App {
             let c = &self.cands[i];
             rows.push(Row {
                 title: c.name.clone(),
-                sub: c.sub.into(),
+                sub: c.sub.clone(),
                 action: c.action.clone(),
                 icon: c.icon.clone(),
-                hist: Some(c.name.to_lowercase()),
+                hist: Some(c.key.clone()),
             });
         }
         rows.truncate(max);
@@ -767,6 +882,18 @@ unsafe fn run_action(hwnd: HWND, a: Action) {
                 .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
                 .spawn();
         }
+        Action::Project(p) => {
+            let code = with_app(|a| a.code_exe.clone()).flatten();
+            match code {
+                Some(exe) => shell_open(&exe, Some(&format!("\"{}\"", p))),
+                None => {
+                    let _ = Command::new("cmd.exe")
+                        .raw_arg(format!("/c code \"{}\"", p))
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+            }
+        }
         Action::Sys(s) => match s {
             Sys::Quit => {
                 let _ = DestroyWindow(hwnd);
@@ -781,7 +908,7 @@ unsafe fn run_action(hwnd: HWND, a: Action) {
     }
 }
 
-unsafe fn execute(hwnd: HWND) {
+unsafe fn execute(hwnd: HWND, ctrl: bool) {
     let Some(Some(row)) = with_app(|a| a.rows.get(a.sel).cloned()) else { return };
     if matches!(row.action, Action::None) {
         return;
@@ -789,6 +916,18 @@ unsafe fn execute(hwnd: HWND) {
     hide(hwnd);
     if let Some(h) = &row.hist {
         with_app(|a| a.bump(h));
+    }
+    // Ctrl+Enter en un proyecto: abrir la carpeta en el Explorador
+    if ctrl {
+        if let Action::Project(p) = &row.action {
+            let folder = if p.to_lowercase().ends_with(".code-workspace") {
+                std::path::Path::new(p).parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or(p.clone())
+            } else {
+                p.clone()
+            };
+            shell_open(&folder, None);
+            return;
+        }
     }
     run_action(hwnd, row.action);
 }
@@ -804,8 +943,10 @@ fn post_index(h: isize, kind: usize, v: Vec<index::Entry>) {
 
 fn start_index(hwnd: HWND) {
     let h = hwnd.0 as isize;
+    let roots = with_app(|a| a.project_roots.clone()).unwrap_or_default();
     thread::spawn(move || {
         post_index(h, 0, index::scan_files());
+        post_index(h, 2, index::scan_projects(&roots));
         post_index(h, 1, index::scan_uwp());
     });
 }
@@ -996,7 +1137,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let vk = wparam.0 as u16;
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE => hide(hwnd),
-                VK_RETURN => execute(hwnd),
+                VK_RETURN => execute(hwnd, GetKeyState(VK_CONTROL.0 as i32) < 0),
                 VK_DOWN | VK_TAB => {
                     with_app(|a| {
                         if !a.rows.is_empty() {
@@ -1058,17 +1199,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             })
             .unwrap_or(false);
             if hit {
-                execute(hwnd);
+                execute(hwnd, false);
             }
             LRESULT(0)
         }
         WM_INDEX => {
             let v = *Box::from_raw(lparam.0 as *mut Vec<index::Entry>);
             with_app(|a| {
-                if wparam.0 == 0 {
-                    a.files = v;
-                } else {
-                    a.uwp = v;
+                match wparam.0 {
+                    0 => a.files = v,
+                    2 => a.projects = v,
+                    _ => a.uwp = v,
                 }
                 a.rebuild();
                 a.refresh();
